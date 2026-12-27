@@ -197,6 +197,28 @@ extension AppleStandardTests {
         XCTAssertEqual(last, Data([70]))
         XCTAssertNoThrow(try counted.installAppleEncryption(payload: payload, wrapKey: key))
     }
+
+    func testCommonCryptoRecordsInteroperateWithCryptoSwiftReference() throws {
+        // Seal with CryptoSwift reference formula, open with AppleStandardRecords (CommonCrypto), and vice versa.
+        let body = Data((0..<4097).map { UInt8($0 & 0xFF) })
+        var refIV = Array(iv)
+        var plain = AppleStandardWire.be(UInt16(body.count)) + body
+        plain += Data(repeating: 0, count: (16 - (plain.count + 20) % 16) % 16)
+        plain += Data((AppleStandardWire.be(UInt32(0)) + plain).sha1())
+        let refEncrypted = try AES(key: Array(key), blockMode: CBC(iv: refIV), padding: .noPadding).encrypt(Array(plain))
+        refIV = Array(refEncrypted.suffix(16))
+
+        let receiver = try AppleStandardRecords(key: key, iv: iv)
+        XCTAssertEqual(try receiver.open(Data(refEncrypted)), body)
+
+        let sender = try AppleStandardRecords(key: key, iv: iv)
+        let sealed1 = try sender.seal(body)
+        let sealed2 = try sender.seal(Data([1, 2, 3]))
+        XCTAssertEqual(Data(sealed1.dropFirst(2)), Data(refEncrypted))
+
+        let dec2 = try AES(key: Array(key), blockMode: CBC(iv: refIV), padding: .noPadding).decrypt(Array(sealed2.dropFirst(2)))
+        XCTAssertEqual(Data(dec2[2..<5]), Data([1, 2, 3]))
+    }
 }
 
 private final class SyntheticWaitingWire: NetworkConnection {

@@ -26,31 +26,20 @@ extension VNCProtocol.ZlibEncoding {
 			? UInt(0)
 			: UInt(Int(rectangle.width) * Int(rectangle.height) * bytesPerPixel)
 
-		var data: Data
+		guard totalRAWBytes > 0 else {
+			throw VNCError.protocol(.noData)
+		}
 
+		let rawPointer: UnsafeRawPointer
 		do {
-			data = try zStream.decompressedData(compressedData: compressedData,
-												uncompressedSize: totalRAWBytes)
-
-			// TODO: Not sure if it makes sense to switch to the dynamic version. Need to profile!
-//			data = try zStream.decompressedData(compressedData: compressedData)
+			rawPointer = try zStream.decompressedPointer(compressedData: compressedData,
+														 uncompressedSize: totalRAWBytes)
 		} catch {
 			throw VNCError.protocol(.frameDecode(encodingType: encodingType, underlyingError: error))
 		}
 
-        guard !data.isEmpty else {
-			throw VNCError.protocol(.noData)
-        }
-
-        guard data.count == totalRAWBytes else {
-			throw VNCError.protocol(.invalidData)
-        }
-
 		let region = rectangle.region
-
-        framebuffer.update(region: region,
-                           data: &data)
-
+		framebuffer.update(region: region, pointer: rawPointer, byteCount: Int(totalRAWBytes))
 		framebuffer.didUpdate(region: region)
     }
 }
@@ -66,7 +55,7 @@ extension VNCProtocol.ZlibEncoding {
 			return .init()
 		}
 
-		let chunkSize = 1024 * 16
+		let chunkSize = 1024 * 64
 
 		let compressedData = try await connection.readBuffered(length: compressedBytesToRead,
 															   minimumChunkSize: 1,

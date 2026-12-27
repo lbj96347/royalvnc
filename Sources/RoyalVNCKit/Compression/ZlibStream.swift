@@ -8,6 +8,8 @@ import Foundation
 
 final class ZlibStream {
 	private let stream: ZlibInflateStream
+	private var scratch = [UInt8]()
+	private static let maxReusableScratchBytes = 33_554_432 * 4
 
 	enum ZlibStreamError: Error {
 		case decompressedDataOverflow
@@ -46,7 +48,7 @@ extension ZlibStream {
 		var decompressedData = Data()
 
 		// TODO: What's the "perfect" buffer size?
-		let bufferSize: UInt = 1024 * 10 * 10
+		let bufferSize: UInt = 1024 * 256
 		let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: .init(bufferSize))
 
 		defer {
@@ -163,5 +165,64 @@ extension ZlibStream {
 		}
 
 		return decompressedData
+	}
+
+	/// Inflates into a reusable buffer owned by this `ZlibStream` (valid until the next call on this instance).
+	/// Eliminates 22+ MB per-frame heap allocations on Retina Zlib / Thousands updates.
+	func decompressedPointer(compressedData: Data,
+							 uncompressedSize: UInt) throws -> UnsafeRawPointer {
+		let required = Int(uncompressedSize)
+		guard required > 0 else {
+			throw VNCError.protocol(.zlibDecompress(underlyingError: ZlibStreamError.decompressedDataLengthMismatch))
+		}
+		if scratch.count < required {
+			if required <= Self.maxReusableScratchBytes {
+				scratch = [UInt8](repeating: 0, count: required)
+			} else {
+				throw VNCError.protocol(.zlibDecompress(underlyingError: ZlibStreamError.decompressedDataOverflow))
+			}
+		}
+
+		let stream = self.stream
+		let flush = ZlibFlush.noFlush
+		let compressedSize = compressedData.count
+
+		try compressedData.withUnsafeBytes { compressedDataPtr in
+			guard let compressedDataBytes = compressedDataPtr.baseAddress?.assumingMemoryBound(to: Bytef.self) else {
+				throw VNCError.protocol(.zlibDecompress(underlyingError: nil))
+			}
+
+			stream.totalOut = 0
+			stream.nextIn = UnsafeMutablePointer(mutating: compressedDataBytes)
+			stream.availIn = .init(compressedSize)
+
+			try scratch.withUnsafeMutableBufferPointer { outBuf in
+				let outBase = outBuf.baseAddress!
+				while true {
+					let doneBytes = stream.totalOut
+					if doneBytes > uncompressedSize {
+						throw VNCError.protocol(.zlibDecompress(underlyingError: ZlibStreamError.decompressedDataOverflow))
+					}
+					let remainingBytes = uncompressedSize - doneBytes
+					if remainingBytes <= 0 { break }
+
+					stream.nextOut = outBase.advanced(by: Int(doneBytes))
+					stream.availOut = .init(remainingBytes)
+
+					do {
+						let isDone = try stream.inflate(flush: flush)
+						if isDone { break }
+					} catch {
+						throw VNCError.protocol(.zlibDecompress(underlyingError: error))
+					}
+				}
+
+				guard stream.totalOut == uncompressedSize else {
+					throw VNCError.protocol(.zlibDecompress(underlyingError: ZlibStreamError.decompressedDataLengthMismatch))
+				}
+			}
+		}
+
+		return scratch.withUnsafeBufferPointer { UnsafeRawPointer($0.baseAddress!) }
 	}
 }

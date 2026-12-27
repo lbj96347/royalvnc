@@ -13,20 +13,12 @@ extension VNCProtocol {
 		let zStream: ZlibStream
 
 		var bytesPerPixel: Int
-
-		var pixelBuffer: Data
-		var tileBuffer: Data
+		private var tilePixels = [UInt32](repeating: 0, count: 64 * 64)
+		private var palette = [UInt32](repeating: 0, count: 128)
 
 		init(zStream: ZlibStream) {
 			self.zStream = zStream
-
-			let bytesPerPixel = 4
-			let bufferLength = Int(Self.tileSize) * Int(Self.tileSize) * bytesPerPixel
-
-			self.bytesPerPixel = bytesPerPixel
-
-			self.pixelBuffer = .init(repeating: 0, count: bufferLength)
-			self.tileBuffer = .init(repeating: 0, count: bufferLength)
+			self.bytesPerPixel = 4
 		}
 
 		static func supportsPixelFormat(_ pixelFormat: VNCProtocol.PixelFormat) -> Bool {
@@ -42,318 +34,206 @@ extension VNCProtocol.ZRLEEncoding {
 						 framebuffer: VNCFramebuffer,
 						 connection: NetworkConnectionReading,
 						 logger: VNCLogger) async throws {
-		// TODO: To support other pixel formats we must refactor to support non-24-bit color depths
 		guard framebuffer.destinationProperties.bytesPerPixel == framebuffer.sourceProperties.bytesPerPixel,
 			  framebuffer.destinationProperties.bitsPerPixel == framebuffer.sourceProperties.bitsPerPixel else {
 			throw VNCError.protocol(.zrleUnsupportedBitsPerPixel(bitsPerPixel: framebuffer.sourceProperties.bitsPerPixel))
 		}
 
 		let currentBytesPerPixel = framebuffer.sourceProperties.bytesPerPixel
-        
-        guard currentBytesPerPixel == 4 else {
-            throw VNCError.protocol(.zrleUnsupportedBitsPerPixel(bitsPerPixel: framebuffer.sourceProperties.bitsPerPixel))
-        }
-
-		if currentBytesPerPixel != self.bytesPerPixel {
-			self.bytesPerPixel = currentBytesPerPixel
-
-			let bufferLength = Int(Self.tileSize) * Int(Self.tileSize) * currentBytesPerPixel
-
-			self.pixelBuffer = .init(repeating: 0, count: bufferLength)
-			self.tileBuffer = .init(repeating: 0, count: bufferLength)
+		guard currentBytesPerPixel == 4 else {
+			throw VNCError.protocol(.zrleUnsupportedBitsPerPixel(bitsPerPixel: framebuffer.sourceProperties.bitsPerPixel))
 		}
+		self.bytesPerPixel = currentBytesPerPixel
 
 		let compressedData = try await VNCProtocol.ZlibEncoding.retrieveCompressedData(connection: connection,
 																					   logger: logger)
-
 		let decompressedData = try zStream.decompressedData(compressedData: compressedData)
 
-		let stream = DataStream(data: decompressedData)
+		let fbWidth = Int(framebuffer.size.width)
+		let fbHeight = Int(framebuffer.size.height)
+		let rectX = Int(rectangle.xPosition)
+		let rectY = Int(rectangle.yPosition)
+		let rectW = Int(rectangle.width)
+		let rectH = Int(rectangle.height)
+		guard rectW >= 0, rectH >= 0, rectX + rectW <= fbWidth, rectY + rectH <= fbHeight else {
+			throw VNCError.protocol(.invalidData)
+		}
 
-		let rectangleWidth = rectangle.width
-		let rectangleHeight = rectangle.height
+		let tileLimit = Int(Self.tileSize)
 
-		let rectangleX = rectangle.xPosition
-		let rectangleY = rectangle.yPosition
+		framebuffer.allocator.lockReadWrite()
+		do {
+			let surface = framebuffer.surfaceAddress.assumingMemoryBound(to: UInt32.self)
+			try decompressedData.withUnsafeBytes { rawBuf in
+				guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else {
+					if rectW > 0 && rectH > 0 { throw VNCError.protocol(.noData) }
+					return
+				}
+				var reader = ZRLEByteReader(base: base, count: decompressedData.count)
 
-		let tileSize = Self.tileSize
+				var tileY = rectY
+				let endY = rectY + rectH
+				let endX = rectX + rectW
 
-        var tileY = rectangleY
+				while tileY < endY {
+					let tileH = min(tileLimit, endY - tileY)
+					var tileX = rectX
 
-        while tileY < rectangleY + rectangleHeight {
-			let tileHeight = min(tileSize, rectangleY + rectangleHeight - tileY)
+					while tileX < endX {
+						let tileW = min(tileLimit, endX - tileX)
+						let tilePixelCount = tileW * tileH
+						let subencoding = try reader.readUInt8()
 
-            var tileX = rectangleX
+						if subencoding == 0 {
+							// Raw 24-bit CPIXELs directly into framebuffer rows
+							for row in 0..<tileH {
+								let dstRow = surface + (tileY + row) * fbWidth + tileX
+								for col in 0..<tileW {
+									dstRow[col] = try reader.readCPixelBGRA()
+								}
+							}
+						} else if subencoding == 1 {
+							// Solid tile
+							let solid = try reader.readCPixelBGRA()
+							for row in 0..<tileH {
+								let dstRow = surface + (tileY + row) * fbWidth + tileX
+								for col in 0..<tileW {
+									dstRow[col] = solid
+								}
+							}
+						} else if subencoding >= 2 && subencoding <= 16 {
+							// Packed palette tile
+							let palSize = Int(subencoding)
+							for i in 0..<palSize {
+								palette[i] = try reader.readCPixelBGRA()
+							}
+							let bpp = palSize <= 2 ? 1 : (palSize <= 4 ? 2 : 4)
+							let mask = (1 << bpp) - 1
+							var encoded = try reader.readUInt8()
 
-            while tileX < rectangleX + rectangleWidth {
-				let tileWidth = min(tileSize, rectangleX + rectangleWidth - tileX)
+							for row in 0..<tileH {
+								let dstRow = surface + (tileY + row) * fbWidth + tileX
+								var shift = 8 - bpp
+								for col in 0..<tileW {
+									if shift < 0 {
+										shift = 8 - bpp
+										encoded = try reader.readUInt8()
+									}
+									let palIdx = (Int(encoded) >> shift) & mask
+									dstRow[col] = palette[palIdx]
+									shift -= bpp
+								}
+								if shift < 8 - bpp && row < tileH - 1 {
+									encoded = try reader.readUInt8()
+								}
+							}
+						} else if subencoding == 128 {
+							// Plain RLE tile
+							var idx = 0
+							while idx < tilePixelCount {
+								let pixel = try reader.readCPixelBGRA()
+								let runLen = try reader.readRLELength()
+								guard idx + runLen <= tilePixelCount else {
+									throw VNCError.protocol(.invalidData)
+								}
+								for i in 0..<runLen {
+									tilePixels[idx + i] = pixel
+								}
+								idx += runLen
+							}
+							blitTileBuffer(to: surface, fbWidth: fbWidth, tileX: tileX, tileY: tileY, tileW: tileW, tileH: tileH)
+						} else if subencoding >= 130 && subencoding <= 255 {
+							// Palette RLE tile
+							let palSize = Int(subencoding - 128)
+							for i in 0..<palSize {
+								palette[i] = try reader.readCPixelBGRA()
+							}
+							var idx = 0
+							while idx < tilePixelCount {
+								var palIdx = Int(try reader.readUInt8())
+								var runLen = 1
+								if palIdx >= 128 {
+									palIdx -= 128
+									runLen = try reader.readRLELength()
+								}
+								guard palIdx < palSize else {
+									throw VNCError.protocol(.zrlePaletteIndexOverflow(paletteIndex: palIdx, paletteSize: UInt8(palSize)))
+								}
+								guard idx + runLen <= tilePixelCount else {
+									throw VNCError.protocol(.zrlePaletteRLELengthOverflow)
+								}
+								let pixel = palette[palIdx]
+								for i in 0..<runLen {
+									tilePixels[idx + i] = pixel
+								}
+								idx += runLen
+							}
+							blitTileBuffer(to: surface, fbWidth: fbWidth, tileX: tileX, tileY: tileY, tileW: tileW, tileH: tileH)
+						} else {
+							throw VNCError.protocol(.zrleInvalidSubencoding(subencoding: subencoding))
+						}
 
-				let actualTileSize = tileWidth * tileHeight
-
-				let tileRegion = VNCRegion(x: tileX,
-										   y: tileY,
-										   width: tileWidth,
-										   height: tileHeight)
-
-//                logger.logDebug("Getting Subencoding of ZRLE Tile (Tile Region: \(tileRegion), Size: \(actualTileSize))")
-
-				let subencoding = try stream.readUInt8()
-
-//				logger.logDebug("Parsing ZRLE Tile Subencoding: \(subencoding))")
-
-				if subencoding == 0 { // RAW data
-					var data = try readPixels(stream: stream,
-                                              logger: logger,
-                                              numberOfPixels: .init(actualTileSize))
-
-					framebuffer.update(region: tileRegion, data: &data)
-				} else if subencoding == 1 { // Solid
-					var background = try readPixels(stream: stream,
-                                                    logger: logger,
-                                                    numberOfPixels: 1)
-
-					framebuffer.fill(region: tileRegion, withPixel: &background)
-				} else if subencoding >= 2 && subencoding <= 16 {
-					var data = try decodePaletteTile(stream: stream,
-                                                     logger: logger,
-													 paletteSize: subencoding,
-													 tileSize: tileSize,
-													 tileWidth: tileWidth,
-													 tileHeight: tileHeight)
-
-					framebuffer.update(region: tileRegion, data: &data)
-				} else if subencoding == 128 {
-					var data = try decodeRLETile(stream: stream,
-                                                 logger: logger,
-												 tileSize: actualTileSize)
-
-					framebuffer.update(region: tileRegion, data: &data)
-				} else if subencoding >= 130 && subencoding <= 255 {
-					let paletteSize = subencoding - 128
-
-					var data = try decodeRLEPaletteTile(stream: stream,
-                                                        logger: logger,
-														paletteSize: paletteSize,
-														tileSize: actualTileSize)
-
-					framebuffer.update(region: tileRegion, data: &data)
-				} else {
-					throw VNCError.protocol(.zrleInvalidSubencoding(subencoding: subencoding))
+						tileX += tileLimit
+					}
+					tileY += tileLimit
 				}
 
-                tileX += tileSize
+				guard reader.offset == decompressedData.count else {
+					throw VNCError.protocol(.invalidData)
+				}
 			}
-
-            tileY += tileSize
+			framebuffer.allocator.unlockReadWrite()
+		} catch {
+			framebuffer.allocator.unlockReadWrite()
+			throw error
 		}
-        
-        guard stream.offset == decompressedData.count else {
-            throw VNCError.protocol(.invalidData)
-        }
 
 		framebuffer.didUpdate(region: rectangle.region)
 	}
+
+	@inline(__always)
+	private func blitTileBuffer(to surface: UnsafeMutablePointer<UInt32>, fbWidth: Int,
+								tileX: Int, tileY: Int, tileW: Int, tileH: Int) {
+		tilePixels.withUnsafeBufferPointer { src in
+			let base = src.baseAddress!
+			for row in 0..<tileH {
+				(surface + (tileY + row) * fbWidth + tileX).update(from: base + row * tileW, count: tileW)
+			}
+		}
+	}
 }
 
-private extension VNCProtocol.ZRLEEncoding {
-	func bitsPerPixelInPalette(paletteSize: Int) -> Int {
-		if paletteSize <= 2 {
-			return 1
-		} else if paletteSize <= 4 {
-			return 2
-		} else if paletteSize <= 16 {
-			return 4
-		}
+private struct ZRLEByteReader {
+	let base: UnsafePointer<UInt8>
+	let count: Int
+	private(set) var offset = 0
 
-		return 0
+	@inline(__always)
+	mutating func readUInt8() throws -> UInt8 {
+		guard offset < count else { throw VNCError.protocol(.noData) }
+		let b = base[offset]
+		offset += 1
+		return b
 	}
 
-	func readPixels(stream: AnyStream,
-                    logger: VNCLogger,
-					numberOfPixels: Int) throws -> Data {
-//        logger.logDebug("Reading \(numberOfPixels) ZRLE pixels")
-
-		let targetLength = numberOfPixels * bytesPerPixel
-
-		try pixelBuffer.withUnsafeMutableBytes { pixelBufferPtr in
-			let length = 3 /* RGB */ * numberOfPixels
-
-			let buffer = try stream.read(length: length)
-
-			var iIdx = 0
-			var jIdx = 0
-
-			let alpha: UInt8 = 255
-
-			while iIdx < numberOfPixels * 4 {
-				guard let target = pixelBufferPtr.baseAddress?.advanced(by: iIdx).assumingMemoryBound(to: UInt8.self) else {
-					throw VNCError.protocol(.invalidData)
-				}
-
-				buffer.copyBytes(to: target, from: jIdx..<jIdx + 3)
-				target[3] = alpha // Add Alpha
-
-				iIdx += 4
-				jIdx += 3
-			}
-		}
-
-		return pixelBuffer[0..<targetLength]
+	@inline(__always)
+	mutating func readCPixelBGRA() throws -> UInt32 {
+		guard offset + 3 <= count else { throw VNCError.protocol(.noData) }
+		let b0 = UInt32(base[offset])
+		let b1 = UInt32(base[offset + 1])
+		let b2 = UInt32(base[offset + 2])
+		offset += 3
+		return b0 | (b1 << 8) | (b2 << 16) | 0xFF00_0000
 	}
 
-	func decodePaletteTile(stream: AnyStream,
-                           logger: VNCLogger,
-						   paletteSize: UInt8,
-						   tileSize: UInt16,
-						   tileWidth: UInt16,
-						   tileHeight: UInt16) throws -> Data {
-//        logger.logDebug("Decoding ZRLE Palette Tile (Palette Size: \(paletteSize), Tile Size: \(tileSize), Tile Width: \(tileWidth), Tile Height: \(tileWidth))")
-
-		try tileBuffer.withUnsafeMutableBytes { tileBufferPtr in
-			let palette = try readPixels(stream: stream,
-										 logger: logger,
-										 numberOfPixels: .init(paletteSize))
-
-			let bitsPerPixel = bitsPerPixelInPalette(paletteSize: .init(paletteSize))
-			let mask = (1 << bitsPerPixel) - 1
-
-			var offset = 0
-			var encoded = try stream.readUInt8()
-
-			for yPos in 0..<tileHeight {
-				var shift = 8 - bitsPerPixel
-
-				for _ in 0..<tileWidth {
-					if shift < 0 {
-						shift = 8 - bitsPerPixel
-
-						encoded = try stream.readUInt8()
-					}
-
-					let indexInPalette = (Int(encoded) >> shift) & mask
-
-					let sourceStartIndex = indexInPalette * 4
-
-					guard let target = tileBufferPtr.baseAddress?.advanced(by: offset).assumingMemoryBound(to: UInt8.self) else {
-						throw VNCError.protocol(.invalidData)
-					}
-
-					palette.copyBytes(to: target, from: sourceStartIndex..<sourceStartIndex + 4)
-
-					offset += 4
-					shift -= bitsPerPixel
-				}
-
-				if shift < 8 - bitsPerPixel && yPos < tileHeight - 1 {
-					encoded = try stream.readUInt8()
-				}
-			}
-		}
-
-		return tileBuffer
-	}
-
-	func decodeRLETile(stream: AnyStream,
-                       logger: VNCLogger,
-					   tileSize: UInt16) throws -> Data {
-//        logger.logDebug("Decoding ZRLE RLE Tile (Tile Size: \(tileSize))")
-
-		try tileBuffer.withUnsafeMutableBytes { tileBufferPtr in
-			var idx = 0
-
-			while idx < tileSize {
-				let pixel = try readPixels(stream: stream,
-										   logger: logger,
-										   numberOfPixels: 1)
-
-				let length = try readRLELength(stream: stream,
-											   logger: logger)
-                
-                guard idx + length <= tileSize else {
-                    throw VNCError.protocol(.invalidData)
-                }
-
-				for _ in 0..<length {
-					let sourceStartIdx = idx * 4
-
-					guard let target = tileBufferPtr.baseAddress?.advanced(by: sourceStartIdx).assumingMemoryBound(to: UInt8.self) else {
-						throw VNCError.protocol(.invalidData)
-					}
-
-					pixel.copyBytes(to: target,
-									count: 4)
-
-					idx += 1
-				}
-			}
-		}
-
-		return tileBuffer
-	}
-
-	func decodeRLEPaletteTile(stream: AnyStream,
-                              logger: VNCLogger,
-							  paletteSize: UInt8,
-							  tileSize: UInt16) throws -> Data {
-//        logger.logDebug("Decoding ZRLE RLE Palette Tile (Palette Size: \(paletteSize), Tile Size: \(tileSize))")
-
-		try tileBuffer.withUnsafeMutableBytes { tileBufferPtr in
-			// palette
-			let palette = try readPixels(stream: stream,
-										 logger: logger,
-										 numberOfPixels: .init(paletteSize))
-
-			var offset = 0
-
-			while offset < tileSize {
-				var indexInPalette = Int(try stream.readUInt8())
-				var length = 1
-
-				if indexInPalette >= 128 {
-					indexInPalette -= 128
-					length = try readRLELength(stream: stream,
-											   logger: logger)
-				}
-
-				if indexInPalette >= paletteSize {
-					throw VNCError.protocol(.zrlePaletteIndexOverflow(paletteIndex: indexInPalette, paletteSize: paletteSize))
-				}
-
-				if offset + length > tileSize {
-					throw VNCError.protocol(.zrlePaletteRLELengthOverflow)
-				}
-
-				for _ in 0..<length {
-					let sourceStartIndex = indexInPalette * 4
-					let targetStartIndex = offset * 4
-
-					guard let target = tileBufferPtr.baseAddress?.advanced(by: targetStartIndex).assumingMemoryBound(to: UInt8.self) else {
-						throw VNCError.protocol(.invalidData)
-					}
-
-					palette.copyBytes(to: target,
-									  from: sourceStartIndex..<sourceStartIndex + 4)
-
-					offset += 1
-				}
-			}
-		}
-
-		return tileBuffer
-	}
-
-	func readRLELength(stream: AnyStream,
-                       logger: VNCLogger) throws -> Int {
-//        logger.logDebug("Reading ZRLE RLE Length")
-
+	@inline(__always)
+	mutating func readRLELength() throws -> Int {
 		var length = 0
-		var current = 0
-
-		repeat {
-			current = .init(try stream.readUInt8())
-			length += current
-		} while (current == 255)
-
+		while true {
+			let b = Int(try readUInt8())
+			length += b
+			if b != 255 { break }
+		}
 		return length + 1
 	}
 }

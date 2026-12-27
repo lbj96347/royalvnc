@@ -300,7 +300,27 @@ extension VNCFramebuffer {
 		}
 
 		lockSurfaceReadWrite()
-		updatePixelBufferWithData(&data, forRegion: region)
+		data.withUnsafeBytes { ptr in
+			if let base = ptr.baseAddress {
+				updatePixelBuffer(withPointer: base, byteCount: ptr.count, forRegion: region)
+			}
+		}
+		unlockSurfaceReadWrite()
+	}
+
+	func update(region: VNCRegion,
+				pointer: UnsafeRawPointer,
+				byteCount: Int) {
+		logger.logDebug("Framebuffer Update Region \(region)")
+
+		guard isValidRegion(region) else {
+			logger.logError("Invalid region: \(region)")
+
+			return
+		}
+
+		lockSurfaceReadWrite()
+		updatePixelBuffer(withPointer: pointer, byteCount: byteCount, forRegion: region)
 		unlockSurfaceReadWrite()
 	}
 
@@ -488,6 +508,16 @@ extension VNCFramebuffer {
 private extension VNCFramebuffer {
 	func updatePixelBufferWithData(_ data: inout Data,
 								   forRegion region: VNCRegion) {
+		data.withUnsafeBytes { ptr in
+			if let base = ptr.baseAddress {
+				updatePixelBuffer(withPointer: base, byteCount: ptr.count, forRegion: region)
+			}
+		}
+	}
+
+	func updatePixelBuffer(withPointer basePointer: UnsafeRawPointer,
+						   byteCount: Int,
+						   forRegion region: VNCRegion) {
 		guard width > 0,
 			  height > 0,
 			  region.size.width > 0,
@@ -508,66 +538,60 @@ private extension VNCFramebuffer {
 		let destinationBytesPerPixel = destinationProperties.bytesPerPixel
 
 		let needsColorConversion = self.needsColorConversion
-		let logger = self.logger
 
 		let fixedAlpha = UInt8(destinationProperties.alphaMax)
 		let alphaOffset = destinationBytesPerPixel - 1
 
 		let sourceColumnLength = regionWidth * sourceBytesPerPixel
 		let destinationColumnLength = regionWidth * destinationBytesPerPixel
+		guard byteCount >= regionHeight * sourceColumnLength else { return }
 
-        let targetBase = surfaceAddress
+		let targetBase = surfaceAddress
+		let sourcePixelDataPtr = UnsafeRawBufferPointer(start: basePointer, count: byteCount)
 
-		data.withUnsafeBytes { sourcePixelDataPtr in
-			for row in 0..<regionHeight {
-				let sourceRowOffset = sourceOffsetOf(row: row, width: regionWidth)
-				let destinationRowOffset = destinationOffsetOf(row: row + regionY, width: frameBufferWidth)
+		for row in 0..<regionHeight {
+			let sourceRowOffset = sourceOffsetOf(row: row, width: regionWidth)
+			let destinationRowOffset = destinationOffsetOf(row: row + regionY, width: frameBufferWidth)
 
-				if !needsColorConversion { // Fast Path
-					let sourceColumnOffsetStart = sourceOffsetOf(column: 0)
-					let destinationColumnOffsetStart = destinationOffsetOf(column: 0 + regionX)
+			if !needsColorConversion { // Fast Path
+				let sourceOffset = sourceRowOffset
+				let destinationOffset = destinationRowOffset + destinationOffsetOf(column: regionX)
+				let source = basePointer.advanced(by: sourceOffset)
+				let target = targetBase.advanced(by: destinationOffset)
 
-					let sourceOffset = sourceRowOffset + sourceColumnOffsetStart
-					let destinationOffset = destinationRowOffset + destinationColumnOffsetStart
-
-					guard let source = sourcePixelDataPtr.baseAddress?.advanced(by: sourceOffset) else {
-						logger.logError("Failed to get baseAddress of data to update framebuffer with")
-
-						return
+				if destinationBytesPerPixel == 4 && alphaOffset == 3 && fixedAlpha == 255 {
+					let dstWords = target.assumingMemoryBound(to: UInt32.self)
+					let alphaMask = UInt32(0xFF00_0000).littleEndian
+					for col in 0..<regionWidth {
+						let word = source.loadUnaligned(fromByteOffset: col &* 4, as: UInt32.self)
+						dstWords[col] = word | alphaMask
 					}
-
-					let target = targetBase.advanced(by: destinationOffset)
-
-					target.copyMemory(from: source,
-									  byteCount: sourceColumnLength)
-
+				} else {
+					target.copyMemory(from: source, byteCount: sourceColumnLength)
 					let targetArr = target.assumingMemoryBound(to: UInt8.self)
-
-                    var idx = alphaOffset
-
-                    while idx < destinationColumnLength {
-                        targetArr[idx] = fixedAlpha
-
-                        idx += destinationBytesPerPixel
-                    }
-				} else { // Slow Path
-					for column in 0..<regionWidth {
-						let sourceColumnOffset = sourceOffsetOf(column: column)
-						let destinationColumnOffset = destinationOffsetOf(column: column + regionX)
-
-						let sourceOffset = sourceRowOffset + sourceColumnOffset
-						let destinationOffset = destinationRowOffset + destinationColumnOffset
-
-						let destinationPixel = destinationPixelWith(sourcePixelData: sourcePixelDataPtr,
-																	sourcePixelDataOffset: sourceOffset)
-
-						let target = targetBase.advanced(by: destinationOffset).assumingMemoryBound(to: UInt8.self)
-
-						target[0] = destinationPixel.blue
-						target[1] = destinationPixel.green
-						target[2] = destinationPixel.red
-						target[3] = fixedAlpha
+					var idx = alphaOffset
+					while idx < destinationColumnLength {
+						targetArr[idx] = fixedAlpha
+						idx += destinationBytesPerPixel
 					}
+				}
+			} else { // Slow Path
+				for column in 0..<regionWidth {
+					let sourceColumnOffset = sourceOffsetOf(column: column)
+					let destinationColumnOffset = destinationOffsetOf(column: column + regionX)
+
+					let sourceOffset = sourceRowOffset + sourceColumnOffset
+					let destinationOffset = destinationRowOffset + destinationColumnOffset
+
+					let destinationPixel = destinationPixelWith(sourcePixelData: sourcePixelDataPtr,
+																sourcePixelDataOffset: sourceOffset)
+
+					let target = targetBase.advanced(by: destinationOffset).assumingMemoryBound(to: UInt8.self)
+
+					target[0] = destinationPixel.blue
+					target[1] = destinationPixel.green
+					target[2] = destinationPixel.red
+					target[3] = fixedAlpha
 				}
 			}
 		}

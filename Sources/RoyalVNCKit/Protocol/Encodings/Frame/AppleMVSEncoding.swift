@@ -8,10 +8,8 @@ extension VNCProtocol {
     final class AppleMVSEncoding: VNCFrameEncoding {
         let encodingType = VNCFrameEncodingType.appleMVS.rawValue
         private(set) var changedPixels = false
-        #if canImport(JavaScriptCore)
-        private var decoder: AppleMVSDecoder?
+        private var decoder: NativeAppleMVSDecoder?
         private weak var previousFramebuffer: VNCFramebuffer?
-        #endif
 
         func decodeRectangle(_ rectangle: VNCProtocol.Rectangle, framebuffer: VNCFramebuffer,
                              connection: NetworkConnectionReading, logger: VNCLogger) async throws {
@@ -21,10 +19,9 @@ extension VNCProtocol {
                 throw VNCError.protocol(.frameDecode(encodingType: encodingType, underlyingError: nil))
             }
             let payload = try await connection.readBuffered(length: length, minimumChunkSize: 1,
-                                                             maximumChunkSize: 16_384)
-            #if canImport(JavaScriptCore)
+                                                             maximumChunkSize: 65_536)
             if decoder == nil || previousFramebuffer !== framebuffer {
-                decoder = try AppleMVSDecoder(logger: logger)
+                decoder = NativeAppleMVSDecoder(logger: logger)
                 previousFramebuffer = framebuffer
             }
             framebuffer.allocator.lockReadWrite()
@@ -39,9 +36,6 @@ extension VNCProtocol {
                 throw VNCError.protocol(.frameDecode(encodingType: encodingType, underlyingError: error))
             }
             if changedPixels { framebuffer.didUpdate(region: rectangle.region) }
-            #else
-            throw VNCError.protocol(.notImplemented(feature: "Apple MVS requires JavaScriptCore"))
-            #endif
         }
     }
 }

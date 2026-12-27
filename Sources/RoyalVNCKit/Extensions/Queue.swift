@@ -12,6 +12,16 @@ final class Queue<T> {
         }
     }
     func dequeue() -> T? { lock.withLock { list.isEmpty ? nil : list.removeFirst().value } }
+    func drain(limit: Int) -> [T] {
+        guard limit > 0 else { return [] }
+        return lock.withLock {
+            guard !list.isEmpty else { return [] }
+            let count = min(limit, list.count)
+            let items = list.prefix(count).map(\.value)
+            list.removeFirst(count)
+            return items
+        }
+    }
     func clear() { lock.withLock { list.removeAll() } }
     func peek() -> T? { lock.withLock { list.first?.value } }
     var isEmpty: Bool { lock.withLock { list.isEmpty } }

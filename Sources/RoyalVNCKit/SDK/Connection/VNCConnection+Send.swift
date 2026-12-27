@@ -68,8 +68,13 @@ private extension VNCConnection {
 		guard !state.disconnectRequested, connection.isReady else { return }
 
         // Input is always sent immediately, independently of the picture request cadence.
-        if let message = clientToServerMessageQueue.dequeue() {
-            try await sendMessage(message)
+        // Drain up to 64 pending messages into one encrypted record / socket write to avoid
+        // serializing 120 Hz pointer/scroll bursts across individual NWConnection completions.
+        let batch = clientToServerMessageQueue.drain(limit: 64)
+        if batch.count == 1 {
+            try await sendMessage(batch[0])
+        } else if !batch.isEmpty {
+            try await sendMessages(batch)
         } else {
             let delay = settings.isAppleStandardEnabled ? 60 : framebufferRequestGate.nextRequestDelay(policy: settings.framebufferRequestPolicy)
             await outboundWake.wait(seconds: max(0.000_001, delay))
@@ -113,4 +118,26 @@ private extension VNCConnection {
             throw error
         }
 	}
+
+	func sendMessages(_ messages: [VNCSendableMessage]) async throws {
+		let buffer = OutboundMessageBuffer(capacity: messages.count * 16)
+		for message in messages {
+			try await message.send(connection: buffer)
+		}
+		guard !buffer.data.isEmpty else { return }
+		await outboundAccess.acquire()
+		do {
+			try await connection.write(data: buffer.data)
+			await outboundAccess.release()
+		} catch {
+			await outboundAccess.release()
+			throw error
+		}
+	}
+}
+
+private final class OutboundMessageBuffer: NetworkConnectionWriting {
+	private(set) var data: Data
+	init(capacity: Int) { data = Data(capacity: capacity) }
+	func write(data chunk: Data) async throws { data.append(chunk) }
 }

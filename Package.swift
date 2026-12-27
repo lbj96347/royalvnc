@@ -78,7 +78,7 @@ let package = Package(
 
             swiftSettings: [
                 .swiftLanguageMode(swiftLanguageMode),
-                
+                .unsafeFlags(["-O"], .when(configuration: .debug)),
                 .unsafeFlags([
                     "-enable-library-evolution"
                 ])
