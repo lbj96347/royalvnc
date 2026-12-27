@@ -13,15 +13,20 @@ extension NWConnection: NetworkConnection {
         let tcpOptions = NWProtocolTCP.Options()
         tcpOptions.connectionTimeout = settings.connectionTimeout
         tcpOptions.noDelay = true
+        tcpOptions.enableKeepalive = true
+        tcpOptions.keepaliveIdle = 15
+        tcpOptions.keepaliveInterval = 5
+        tcpOptions.keepaliveCount = 3
 
         let connectionParameters = NWParameters(tls: nil,
                                                 tcp: tcpOptions)
 
-        connectionParameters.expiredDNSBehavior = .allow
-        connectionParameters.serviceClass = .interactiveVideo
+        connectionParameters.expiredDNSBehavior = .systemDefault
+        connectionParameters.serviceClass = .responsiveData
 
+        let port = NWEndpoint.Port(rawValue: settings.port) ?? .any
         self.init(host: .init(settings.host),
-                  port: .init(rawValue: settings.port)!,
+                  port: port,
                   using: connectionParameters)
     }
 
@@ -77,34 +82,35 @@ extension NWConnection: NetworkConnectionReading {
               maximumLength: Int) async throws -> Data {
 		return try await withCheckedThrowingContinuation { continuation in
 			receive(minimumIncompleteLength: minimumLength, maximumLength: maximumLength) { content, _, isComplete, error in
-				guard !isComplete else {
+				// Deliver trailing bytes before reporting end-of-stream (per NWConnection.receive docs).
+				if let content, !content.isEmpty {
+					let receivedLength = content.count
+
+					guard receivedLength >= minimumLength,
+						  receivedLength <= maximumLength else {
+						continuation.resume(throwing: VNCError.protocol(.invalidData))
+
+						return
+					}
+
+					continuation.resume(returning: content)
+
+					return
+				}
+
+				if isComplete {
 					continuation.resume(throwing: VNCError.connection(.closed))
 
 					return
 				}
 
-				guard error == nil else {
-					continuation.resume(throwing: error!)
+				if let error {
+					continuation.resume(throwing: error)
 
 					return
 				}
 
-				guard let content else {
-					continuation.resume(throwing: VNCError.protocol(.noData))
-
-					return
-				}
-
-				let receivedLength = content.count
-
-				guard receivedLength >= minimumLength,
-					  receivedLength <= maximumLength else {
-					continuation.resume(throwing: VNCError.protocol(.invalidData))
-
-					return
-				}
-
-				continuation.resume(returning: content)
+				continuation.resume(throwing: VNCError.protocol(.noData))
 			}
 		}
 	}

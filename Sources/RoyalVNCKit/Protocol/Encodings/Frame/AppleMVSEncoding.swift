@@ -24,7 +24,7 @@ extension VNCProtocol {
                                                              maximumChunkSize: 16_384)
             #if canImport(JavaScriptCore)
             if decoder == nil || previousFramebuffer !== framebuffer {
-                decoder = try AppleMVSDecoder()
+                decoder = try AppleMVSDecoder(logger: logger)
                 previousFramebuffer = framebuffer
             }
             framebuffer.allocator.lockReadWrite()
@@ -59,11 +59,18 @@ final class AppleMVSDecoder {
     private let context: JSContext
     private let decodeFunction: JSValue
 
-    init() throws {
-        guard let context = JSContext() else { throw VNCError.protocol(.invalidData) }
+    private let logger: VNCLogger?
+
+    init(logger: VNCLogger? = nil) throws {
+        self.logger = logger
+        guard let context = JSContext() else {
+            logger?.logError("Apple MVS failed to create JSContext")
+            throw VNCError.protocol(.invalidData)
+        }
         var source = "const Log = { Warn: function(message) { throw new Error(message); } };\n"
         for name in ["mvs-bitstream", "mvs-tables", "mvs-idct", "mvs-rice", "mvs-huffman", "mvs"] {
             guard let url = Bundle.module.url(forResource: name, withExtension: "js", subdirectory: "AppleMVS") else {
+                logger?.logError("Apple MVS missing bundled resource: \(name).js")
                 throw VNCError.protocol(.invalidData)
             }
             var script = try String(contentsOf: url, encoding: .utf8)
@@ -74,7 +81,10 @@ final class AppleMVSDecoder {
             script = script.replacingOccurrences(of: "count++;", with: "if (++count > 1024) throw new Error('MVS unary overflow');")
             source += script + "\n"
         }
-        guard context.evaluateScript(source) != nil, context.exception == nil else {
+        if context.evaluateScript(source) == nil || context.exception != nil {
+            let reason = context.exception?.toString() ?? "unknown script evaluation error"
+            context.exception = nil
+            logger?.logError("Apple MVS script evaluation failed: \(reason)")
             throw VNCError.protocol(.invalidData)
         }
         let bridge = #"""
@@ -127,6 +137,9 @@ final class AppleMVSDecoder {
         })()
         """#
         guard let function = context.evaluateScript(bridge), context.exception == nil else {
+            let reason = context.exception?.toString() ?? "unknown bridge evaluation error"
+            context.exception = nil
+            logger?.logError("Apple MVS bridge evaluation failed: \(reason)")
             throw VNCError.protocol(.invalidData)
         }
         self.context = context
@@ -161,7 +174,9 @@ final class AppleMVSDecoder {
         let pixelsValue = JSValue(jsValueRef: pixelsObject, in: context)!
         let changed = decodeFunction.call(withArguments: [inputValue, pixelsValue, canvasWidth, canvasHeight, x, y, width, height])
         guard context.exception == nil, let changed, !changed.isUndefined else {
+            let reason = context.exception?.toString() ?? "undefined result"
             context.exception = nil
+            logger?.logError("Apple MVS decode failed: \(reason)")
             throw VNCError.protocol(.invalidData)
         }
         return changed.toBool()

@@ -152,10 +152,78 @@ extension AppleStandardTests {
         catch { XCTAssertTrue(error is AppleStandardError) }
         XCTAssertEqual(client.framebuffer?.size, VNCSize(width: 3, height: 1))
     }
+
+    func testWaitingStateIsNonFatalAndNotifiesObserver() {
+        let wire = SyntheticWaitingWire()
+        let client = VNCConnection(settings: .init(isDebugLoggingEnabled: false, hostname: "fixture", port: 5900,
+            isShared: true, isScalingEnabled: false, useDisplayLink: false,
+            inputMode: .none, isClipboardRedirectionEnabled: false,
+            colorDepth: .depth24Bit, frameEncodings: [.zlib, .zrle], isAppleStandardEnabled: true))
+        let delegate = SyntheticAppleDelegate()
+        client.delegate = delegate
+        let counted = CountingNetworkConnection(base: wire)
+        counted.setStatusUpdateHandler(client.connectionStatusDidChange)
+        client.connection = counted
+        client.beginConnecting()
+
+        wire.emit(.waiting(NSError(domain: NSPOSIXErrorDomain, code: Int(ENETDOWN))))
+        XCTAssertEqual(client.connectionState.status, .connecting)
+        XCTAssertFalse(client.state.disconnectRequested)
+        XCTAssertNotNil(client.waitingReason)
+        XCTAssertEqual(delegate.waitingCount, 1)
+    }
+
+    func testCountingNetworkConnectionCursorReadsAcrossRecordsAndRekey() async throws {
+        let wire = SyntheticWaitingWire()
+        let counted = CountingNetworkConnection(base: wire)
+        let wrap = try AES(key: Array(key), blockMode: ECB(), padding: .noPadding)
+        let payload = AppleStandardWire.be(UInt32(1)) + Data(try wrap.encrypt(Array(key))) + Data(try wrap.encrypt(Array(iv)))
+        try counted.installAppleEncryption(payload: payload, wrapKey: key)
+
+        let sender = try AppleStandardRecords(key: key, iv: iv)
+        wire.incoming = try sender.seal(Data([10, 20, 30, 40, 50])) + sender.seal(Data([60, 70]))
+
+        var received = Data()
+        for _ in 0..<5 {
+            received += try await counted.read(minimumLength: 1, maximumLength: 1)
+        }
+        XCTAssertEqual(received, Data([10, 20, 30, 40, 50]))
+
+        let next = try await counted.read(minimumLength: 1, maximumLength: 1)
+        XCTAssertEqual(next, Data([60]))
+        XCTAssertThrowsError(try counted.installAppleEncryption(payload: payload, wrapKey: key),
+                             "Must reject rekey while decrypted plaintext remains unread")
+        let last = try await counted.read(minimumLength: 1, maximumLength: 1)
+        XCTAssertEqual(last, Data([70]))
+        XCTAssertNoThrow(try counted.installAppleEncryption(payload: payload, wrapKey: key))
+    }
 }
 
-private final class SyntheticAppleDelegate: VNCConnectionDelegate {
+private final class SyntheticWaitingWire: NetworkConnection {
+    var status: NetworkConnectionStatus { .setup }
+    var isReady: Bool { false }
+    var incoming = Data()
+    private var handler: NetworkConnectionStatusUpdateHandler?
+    required init(settings: NetworkConnectionSettings) {}
+    init() {}
+    func setStatusUpdateHandler(_ handler: NetworkConnectionStatusUpdateHandler?) { self.handler = handler }
+    func cancel() {}
+    func start(queue: DispatchQueue) {}
+    func emit(_ status: NetworkConnectionStatus) { handler?(status) }
+    func read(minimumLength: Int, maximumLength: Int) async throws -> Data {
+        guard !incoming.isEmpty else { throw AppleStandardError.invalidMessage }
+        let count = min(maximumLength, incoming.count)
+        let chunk = Data(incoming.prefix(count))
+        incoming = Data(incoming.dropFirst(count))
+        return chunk
+    }
+    func write(data: Data) async throws {}
+}
+
+private final class SyntheticAppleDelegate: VNCConnectionDelegate, VNCConnectionWaitingObserver {
     var pixelUpdates = 0
+    var waitingCount = 0
+    func connection(_ connection: VNCConnection, isWaitingWith error: Error) { waitingCount += 1 }
     func connection(_ connection: VNCConnection, stateDidChange connectionState: VNCConnection.ConnectionState) {}
     func connection(_ connection: VNCConnection, credentialFor authenticationType: VNCAuthenticationType,
                     completion: @escaping (VNCCredential?) -> Void) {

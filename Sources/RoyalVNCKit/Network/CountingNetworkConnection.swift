@@ -12,11 +12,12 @@ final class CountingNetworkConnection: NetworkConnection {
     private var receiveRecords: AppleStandardRecords?
     private var sendRecords: AppleStandardRecords?
     private var plaintext = Data()
+    private var plaintextOffset = 0
     var isAppleEncrypted: Bool { sendRecords != nil }
     func installAppleEncryption(payload: Data, wrapKey: Data) throws {
         let (key, iv) = try AppleStandardRecords.unwrap(payload, key: wrapKey)
         if let receiveRecords, let sendRecords {
-            guard plaintext.isEmpty else { throw AppleStandardError.invalidMessage }
+            guard plaintextOffset >= plaintext.count else { throw AppleStandardError.invalidMessage }
             try receiveRecords.rekey(key: key, iv: iv)
             try sendRecords.rekey(key: key, iv: iv)
         } else {
@@ -43,16 +44,24 @@ final class CountingNetworkConnection: NetworkConnection {
     func read(minimumLength: Int, maximumLength: Int) async throws -> Data {
         guard let receiveRecords else { return try await readWire(minimumLength: minimumLength, maximumLength: maximumLength) }
         guard minimumLength > 0, maximumLength >= minimumLength else { throw AppleStandardError.invalidMessage }
-        if plaintext.isEmpty {
+        if plaintextOffset >= plaintext.count {
             let header = try await readWireExactly(2)
             let length = Int(header[0]) * 256 + Int(header[1])
             guard length >= 32, length <= 65520, length % 16 == 0 else { throw AppleStandardError.integrity }
             let ciphertext = try await readWireExactly(length)
             plaintext = try receiveRecords.open(ciphertext)
+            plaintextOffset = 0
         }
-        guard !plaintext.isEmpty else { throw AppleStandardError.invalidMessage }
-        let result = Data(plaintext.prefix(maximumLength))
-        plaintext = Data(plaintext.dropFirst(result.count))
+        let available = plaintext.count - plaintextOffset
+        guard available > 0 else { throw AppleStandardError.invalidMessage }
+        let count = min(maximumLength, available)
+        let start = plaintext.startIndex + plaintextOffset
+        let result = Data(plaintext[start..<(start + count)])
+        plaintextOffset += count
+        if plaintextOffset >= plaintext.count {
+            plaintext.removeAll(keepingCapacity: true)
+            plaintextOffset = 0
+        }
         return result
     }
     private func readWireExactly(_ length: Int) async throws -> Data {

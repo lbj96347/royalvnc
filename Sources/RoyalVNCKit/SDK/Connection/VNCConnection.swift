@@ -46,7 +46,12 @@ public final class VNCConnection: NSObjectOrAnyObject {
 
 	// MARK: - Private Properties
 	private let queue = DispatchQueue(label: "com.royalapps.royalvnc.connectionqueue",
-									  attributes: .concurrent)
+									  qos: .userInitiated)
+	private let lifecycleLock = NSLock()
+	private var handshakeStarted = false
+	private var currentWaitingReason: String?
+
+	public var waitingReason: String? { lifecycleLock.withLock { currentWaitingReason } }
 
 	private let sharedZStream: ZlibStream
     private let sharedZRLEZStream: ZlibStream
@@ -337,6 +342,10 @@ extension VNCConnection {
 		guard !state.disconnectRequested else { return }
 
 		state.disconnectRequested = true
+		receiveTask?.cancel()
+		receiveTask = nil
+		sendTask?.cancel()
+		sendTask = nil
         framebufferRequestGate.stop()
         outboundWake.signal()
 		updateConnectionState(.disconnecting)
@@ -377,7 +386,7 @@ extension VNCConnection {
 }
 
 // MARK: - Connection State Change Handling
-private extension VNCConnection {
+extension VNCConnection {
 	func connectionStatusDidChange(_ newState: NetworkConnectionStatus) {
 		switch newState {
 			case .setup:
@@ -388,13 +397,16 @@ private extension VNCConnection {
 
 			case .ready:
 				logger.logDebug("Connection State - Ready")
+				lifecycleLock.withLock { currentWaitingReason = nil }
 
 				connectionDidBecomeReady()
 
 			case .waiting(let error):
-				logger.logDebug("Connection State - Waiting with error: \(error)")
-
-				connectionDidFail(error: .connection(.failed(error)))
+				// Non-terminal per Apple TN3151 / NWConnection docs: allow Network.framework to recover
+				// from transient Wi-Fi, mDNS, VPN, or Local Network privacy evaluation delays.
+				logger.logInfo("Connection State - Waiting with error: \(error)")
+				lifecycleLock.withLock { currentWaitingReason = error.localizedDescription }
+				(delegate as? VNCConnectionWaitingObserver)?.connection(self, isWaitingWith: error)
 
 			case .failed(let error):
 				logger.logDebug("Connection State - Failed with error: \(error)")
@@ -412,6 +424,13 @@ private extension VNCConnection {
 	}
 
 	func connectionDidBecomeReady() {
+		let shouldStart = lifecycleLock.withLock { () -> Bool in
+			guard !handshakeStarted, !state.disconnectRequested else { return false }
+			handshakeStarted = true
+			return true
+		}
+		guard shouldStart else { return }
+
 		Task {
 			do {
 				try await handshake()

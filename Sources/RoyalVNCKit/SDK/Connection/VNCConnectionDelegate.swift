@@ -53,3 +53,8 @@ public protocol VNCUpdateTimingObserver: AnyObject {
     func framebufferUpdateRequested()
     func framebufferUpdateReceived()
 }
+
+/// Optional passive observer for non-fatal NWConnection `.waiting` transitions.
+public protocol VNCConnectionWaitingObserver: AnyObject {
+    func connection(_ connection: VNCConnection, isWaitingWith error: Error)
+}
