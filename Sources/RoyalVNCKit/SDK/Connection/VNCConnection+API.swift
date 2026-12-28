@@ -159,7 +159,7 @@ public extension VNCConnection {
     @discardableResult
     func requestAppleServerScale(_ scale: Double) -> Bool {
         guard state.isAppleRemoteDesktop, connectionState.status == .connected,
-              scale == 1 || scale == 0.75 || scale == 0.5 else { return false }
+              scale.isFinite, (0.5...1.0).contains(scale) else { return false }
         state.appleServerScale = scale
         enqueueClientToServerMessage(VNCProtocol.AppleServerScale(scale: scale))
         return true
