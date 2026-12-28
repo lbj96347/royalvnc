@@ -169,7 +169,7 @@ public final class VNCConnection: NSObjectOrAnyObject {
 
     func orderedEncodingTypes() throws -> [VNCEncodingType] {
         if settings.isAppleStandardEnabled {
-            return (settings.frameEncodings.map { $0.rawValue } + [6,16,0,1,-223,-224,-239,1103,1104,1105]).uniqued()
+            return ([1] + settings.frameEncodings.map { $0.rawValue } + [6,16,0,-223,-224,-239,1103,1104,1105]).uniqued()
         }
 		// Frame Encodings (Required)
 		var encs: [VNCEncodingType] = [

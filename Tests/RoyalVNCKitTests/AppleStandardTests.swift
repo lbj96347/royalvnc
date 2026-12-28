@@ -52,7 +52,8 @@ final class AppleStandardTests: XCTestCase {
             frameEncodings: [.appleMVS,.appleThousands,.zlib,.zrle], isAppleStandardEnabled: true)
         let client = VNCConnection(settings: settings)
         let encodings = try client.orderedEncodingTypes().map(\.rawValue)
-        XCTAssertEqual(Array(encodings.prefix(4)), [1011,1002,6,16])
+        XCTAssertEqual(Array(encodings.prefix(5)), [1,1011,1002,6,16])
+        XCTAssertLessThan(try XCTUnwrap(encodings.firstIndex(of: 1)), try XCTUnwrap(encodings.firstIndex(of: 0)))
         XCTAssertFalse(encodings.contains(1010)); XCTAssertFalse(encodings.contains(1110))
         XCTAssertFalse(encodings.contains(-313))
     }
@@ -77,7 +78,7 @@ extension AppleStandardTests {
         XCTAssertTrue(client.requestAppleStandardFullQuality())
         let message = try XCTUnwrap(client.clientToServerMessageQueue.dequeue())
         try await message.send(connection: client.connection)
-        XCTAssertEqual(Array(wire.outboundEncodings.prefix(2)), [6,16])
+        XCTAssertEqual(Array(wire.outboundEncodings.prefix(3)), [1,6,16])
         XCTAssertFalse(wire.outboundEncodings.contains(1011))
         XCTAssertFalse(wire.outboundEncodings.contains(1002))
         XCTAssertEqual(wire.fullRequests, requests + 1)
