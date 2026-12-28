@@ -81,7 +81,7 @@ extension VNCConnection {
         guard w > 0, h > 0 else { return }
         var message = Data()
         if full {
-            if !appleStandard.sentInitialScale,
+            if full, connection.isAppleEncrypted, !appleStandard.sentInitialScale,
                let scale = settings.initialAppleServerScale,
                scale.isFinite, scale >= 0.5, scale < 1 {
                 state.appleServerScale = scale
