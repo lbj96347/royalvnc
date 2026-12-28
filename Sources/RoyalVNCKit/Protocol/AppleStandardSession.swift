@@ -73,6 +73,7 @@ final class AppleStandardSession {
     var authKey: Data?
     var pendingRekey: Data?
     var needsRearm = false
+    var sentInitialScale = false
     var cursors: [UInt32: VNCCursor] = [:]
     var cursorBytes = 0
     var currentCursor: VNCCursor = .empty

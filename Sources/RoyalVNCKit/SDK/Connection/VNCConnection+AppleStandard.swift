@@ -81,7 +81,14 @@ extension VNCConnection {
         guard w > 0, h > 0 else { return }
         var message = Data()
         if full {
-            message = Data([3,0,0,0,0,0]) + AppleStandardWire.be(w) + AppleStandardWire.be(h)
+            if !appleStandard.sentInitialScale,
+               let scale = settings.initialAppleServerScale,
+               scale.isFinite, scale >= 0.5, scale < 1 {
+                state.appleServerScale = scale
+                appleStandard.sentInitialScale = true
+                message += VNCProtocol.AppleServerScale(scale: scale).data
+            }
+            message += Data([3,0,0,0,0,0]) + AppleStandardWire.be(w) + AppleStandardWire.be(h)
             (delegate as? VNCFramebufferStatisticsObserver)?.framebufferUpdateRequested(incremental: false)
             (delegate as? VNCUpdateTimingObserver)?.framebufferUpdateRequested()
         }
