@@ -82,13 +82,17 @@ extension VNCConnection {
 
         let framebufferWidth = framebuffer?.size.width ?? 0
         let framebufferHeight = framebuffer?.size.height ?? 0
+        let scale = (settings.isAppleStandardEnabled && state.appleServerScale > 0 && state.appleServerScale < 1)
+            ? state.appleServerScale : 1
+        let maxWidth = UInt16(clamping: Int((Double(framebufferWidth) / scale).rounded()))
+        let maxHeight = UInt16(clamping: Int((Double(framebufferHeight) / scale).rounded()))
 
-        if normalizedY > framebufferHeight {
-            normalizedY = framebufferHeight
+        if normalizedY > maxHeight {
+            normalizedY = maxHeight
         }
 
-        if normalizedX > framebufferWidth {
-            normalizedX = framebufferWidth
+        if normalizedX > maxWidth {
+            normalizedX = maxWidth
         }
 
         let normalizedPosition = VNCProtocol.MousePosition(x: normalizedX,

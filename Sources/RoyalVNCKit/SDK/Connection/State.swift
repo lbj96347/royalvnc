@@ -25,6 +25,7 @@ extension VNCConnection {
 
 		var areContinuousUpdatesSupported = false
 		var areContinuousUpdatesEnabled = false
+		var appleServerScale: Double = 1
 	}
 }
 
